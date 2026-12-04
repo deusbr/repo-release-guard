@@ -1,6 +1,6 @@
 {
   "name": "repo-release-guard",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Portable AI Skill, CLI, and zero-dependency stdio MCP server for git worktree inspection, pre-release repository hygiene audits, and SemVer readiness checks.",
   "main": "index.cjs",
   "bin": {

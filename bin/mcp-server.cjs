@@ -4,6 +4,9 @@
 const pkg = require('../package.json');
 const { auditRepoHygiene, listWorktrees, planReleaseTag } = require('../lib/audit.cjs');
 
+const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_HEADER_BYTES = 8 * 1024;
+
 const TOOLS = [
   {
     name: 'audit_repo_hygiene',
@@ -27,7 +30,7 @@ const TOOLS = [
   },
   {
     name: 'plan_release_tag',
-    description: 'Verify SemVer tag alignment with package.json and working tree cleanliness before tagging a release.',
+    description: 'Verify SemVer tag alignment with package.json/pyproject.toml, tag uniqueness, and working tree cleanliness before tagging a release.',
     inputSchema: {
       type: 'object',
       required: ['repoPath', 'tag'],
@@ -51,16 +54,25 @@ function writeMessage(payload, framing = 'ndjson') {
 }
 
 function respond(id, result, framing = 'ndjson') {
-  writeMessage({ jsonrpc: '2.0', id, result }, framing);
+  writeMessage({ jsonrpc: '2.0', id: id === undefined ? null : id, result }, framing);
 }
 
 function respondError(id, code, message, framing = 'ndjson') {
-  writeMessage({ jsonrpc: '2.0', id, error: { code, message } }, framing);
+  writeMessage({ jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } }, framing);
+}
+
+function startsWithContentLength(buf) {
+  return buf.subarray(0, 15).toString('ascii').toLowerCase() === 'content-length:';
 }
 
 function drainJsonRpcFrames(buf) {
   const frames = [];
   let cursor = 0;
+  // After a broken Content-Length header the body boundary is unknown: nothing that follows may run.
+  const fatal = (error) => {
+    frames.push({ framing: 'content-length', code: -32600, error, fatal: true });
+    return { frames, rest: buf.subarray(buf.length) };
+  };
 
   while (cursor < buf.length) {
     while (cursor < buf.length && (buf[cursor] === 13 || buf[cursor] === 10 || buf[cursor] === 32 || buf[cursor] === 9)) {
@@ -69,7 +81,7 @@ function drainJsonRpcFrames(buf) {
     if (cursor >= buf.length) break;
 
     const slice = buf.subarray(cursor);
-    if (slice.subarray(0, 15).toString('ascii').toLowerCase() === 'content-length:') {
+    if (startsWithContentLength(slice)) {
       const headerEndCrlf = slice.indexOf('\r\n\r\n');
       const headerEndLf = slice.indexOf('\n\n');
       let headerEnd = -1;
@@ -81,16 +93,16 @@ function drainJsonRpcFrames(buf) {
         headerEnd = headerEndLf;
         sepLen = 2;
       }
+      if (headerEnd > MAX_HEADER_BYTES || (headerEnd === -1 && slice.length > MAX_HEADER_BYTES)) {
+        return fatal('Content-Length header block is too large');
+      }
       if (headerEnd === -1) break;
 
       const headerStr = slice.subarray(0, headerEnd).toString('ascii');
-      const lenMatch = headerStr.match(/content-length:\s*(\d+)/i);
-      if (!lenMatch) {
-        cursor += headerEnd + sepLen;
-        frames.push({ framing: 'content-length', error: 'Invalid Content-Length header' });
-        continue;
-      }
-      const bodyLen = Number(lenMatch[1]);
+      const lenText = headerStr.match(/content-length:([^\r\n]*)/i)[1].trim();
+      const bodyLen = /^\d+$/.test(lenText) ? Number(lenText) : NaN;
+      if (Number.isNaN(bodyLen)) return fatal('Invalid Content-Length header');
+      if (bodyLen > MAX_BUFFER_BYTES) return fatal('Content-Length exceeds maximum buffer size');
       const bodyStart = headerEnd + sepLen;
       if (slice.length < bodyStart + bodyLen) break;
 
@@ -98,29 +110,84 @@ function drainJsonRpcFrames(buf) {
       cursor += bodyStart + bodyLen;
       try {
         frames.push({ framing: 'content-length', message: JSON.parse(bodyStr) });
-      } catch (err) {
-        frames.push({ framing: 'content-length', error: err.message });
+      } catch {
+        frames.push({ framing: 'content-length', code: -32700, error: 'Parse error: invalid JSON' });
       }
       continue;
     }
 
     const nlIdx = slice.indexOf(10);
     if (nlIdx === -1) break;
-    const line = slice.subarray(0, nlIdx).toString('utf8').trim();
     cursor += nlIdx + 1;
+    if (nlIdx > MAX_BUFFER_BYTES) {
+      frames.push({ framing: 'ndjson', code: -32600, error: `Request line exceeds ${MAX_BUFFER_BYTES} bytes limit` });
+      continue;
+    }
+    const line = slice.subarray(0, nlIdx).toString('utf8').trim();
     if (!line) continue;
     try {
       frames.push({ framing: 'ndjson', message: JSON.parse(line) });
-    } catch (err) {
-      frames.push({ framing: 'ndjson', error: err.message });
+    } catch {
+      frames.push({ framing: 'ndjson', code: -32700, error: 'Parse error: invalid JSON' });
     }
   }
 
   return { frames, rest: buf.subarray(cursor) };
 }
 
+function createFrameReader() {
+  let buffer = Buffer.alloc(0);
+  let discardingLine = false;
+  let closed = false;
+
+  return function push(input) {
+    if (closed) return [];
+    let chunk = input;
+    if (discardingLine) {
+      const nlIdx = chunk.indexOf(10);
+      if (nlIdx === -1) return [];
+      discardingLine = false;
+      chunk = chunk.subarray(nlIdx + 1);
+    }
+    const { frames, rest } = drainJsonRpcFrames(Buffer.concat([buffer, chunk]));
+    buffer = rest;
+    if (frames.some((frame) => frame.fatal)) {
+      closed = true;
+    } else if (buffer.length > MAX_BUFFER_BYTES && !startsWithContentLength(buffer)) {
+      // Drop the whole oversized line, including the part that has not arrived yet.
+      buffer = Buffer.alloc(0);
+      discardingLine = true;
+      frames.push({ framing: 'ndjson', code: -32600, error: `Request line exceeds ${MAX_BUFFER_BYTES} bytes limit` });
+    }
+    return frames;
+  };
+}
+
+function validateToolArgs(toolName, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return 'Tool arguments must be a plain JSON object.';
+  }
+  const toolDef = TOOLS.find((t) => t.name === toolName);
+  if (!toolDef) return null;
+
+  const allowedKeys = new Set(Object.keys(toolDef.inputSchema.properties || {}));
+  for (const key of Object.keys(args)) {
+    if (!allowedKeys.has(key)) {
+      return `Unexpected parameter: ${key}`;
+    }
+  }
+  for (const reqKey of toolDef.inputSchema.required || []) {
+    if (typeof args[reqKey] !== 'string' || !args[reqKey].trim()) {
+      return `Missing or invalid required string parameter: ${reqKey}`;
+    }
+  }
+  return null;
+}
+
 function handleMessage(msg, framing = 'ndjson') {
-  if (!msg || typeof msg !== 'object') return;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return respondError(null, -32600, 'Invalid JSON-RPC request object', framing);
+  }
   if (msg.method === 'initialize') {
     return respond(
       msg.id,
@@ -140,7 +207,22 @@ function handleMessage(msg, framing = 'ndjson') {
     return respond(msg.id, { tools: TOOLS }, framing);
   }
   if (msg.method === 'tools/call') {
-    const { name, arguments: args = {} } = msg.params || {};
+    if (!msg.params || typeof msg.params !== 'object' || Array.isArray(msg.params)) {
+      return respondError(msg.id, -32602, 'Invalid params: expected object', framing);
+    }
+    const { name, arguments: args = {} } = msg.params;
+    if (typeof name !== 'string' || !name) {
+      return respondError(msg.id, -32602, 'Invalid params: tool name is required', framing);
+    }
+    const toolExists = TOOLS.some((t) => t.name === name);
+    if (!toolExists) {
+      return respondError(msg.id, -32601, `Unknown tool: ${name}`, framing);
+    }
+    const validationError = validateToolArgs(name, args);
+    if (validationError) {
+      return respondError(msg.id, -32602, validationError, framing);
+    }
+
     try {
       let payload;
       if (name === 'audit_repo_hygiene') {
@@ -149,8 +231,6 @@ function handleMessage(msg, framing = 'ndjson') {
         payload = listWorktrees(args.repoPath, process.env.GIT_BIN || 'git');
       } else if (name === 'plan_release_tag') {
         payload = planReleaseTag(args.repoPath, args.tag, process.env.GIT_BIN || 'git');
-      } else {
-        return respondError(msg.id, -32601, `Unknown tool: ${name}`, framing);
       }
       return respond(
         msg.id,
@@ -175,20 +255,26 @@ function handleMessage(msg, framing = 'ndjson') {
   }
 }
 
-if (require.main === module) {
-  let buffer = Buffer.alloc(0);
+function startServer() {
+  const push = createFrameReader();
+  process.stdout.on('error', (err) => {
+    if (err && err.code === 'EPIPE') process.exit(0);
+  });
   process.stdin.on('data', (chunk) => {
-    buffer = Buffer.concat([buffer, chunk]);
-    const { frames, rest } = drainJsonRpcFrames(buffer);
-    buffer = rest;
-    for (const frame of frames) {
-      if (frame.error) {
-        respondError(null, -32700, `Parse error: ${frame.error}`, frame.framing);
-      } else {
+    for (const frame of push(chunk)) {
+      if (!frame.error) {
         handleMessage(frame.message, frame.framing);
+        continue;
+      }
+      respondError(null, frame.code, frame.error, frame.framing);
+      if (frame.fatal) {
+        process.exitCode = 1;
+        process.stdin.destroy();
       }
     }
   });
 }
 
-module.exports = { TOOLS, drainJsonRpcFrames, handleMessage };
+if (require.main === module) startServer();
+
+module.exports = { MAX_BUFFER_BYTES, TOOLS, createFrameReader, drainJsonRpcFrames, handleMessage, startServer, validateToolArgs };

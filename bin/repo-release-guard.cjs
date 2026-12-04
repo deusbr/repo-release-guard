@@ -12,7 +12,7 @@ function printHelp() {
       'Commands:',
       '  audit [path] [--json]               Audit baseline files, manifest metadata, .env & secret patterns',
       '  worktrees [path] [--json]           List active git worktrees via porcelain parser',
-      '  plan-tag <path> <tag> [--json]      Verify SemVer tag alignment and clean working tree',
+      '  plan-tag <path> <tag> [--json]      Verify SemVer tag alignment, uniqueness, and clean working tree',
       '  mcp                                 Start the stdio JSON-RPC 2.0 MCP server',
       '',
       'Options:',
@@ -43,6 +43,11 @@ function parseArgs(argv) {
   return { positionals, json, help, version, gitBin };
 }
 
+function formatFinding(finding) {
+  const loc = finding.line ? `${finding.file}:${finding.line}` : finding.file;
+  return finding.preview ? `${loc} (${finding.rule}: ${finding.preview})` : `${loc} (${finding.rule})`;
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const [cmd, ...rest] = opts.positionals;
@@ -57,7 +62,7 @@ function main() {
   }
 
   if (cmd === 'mcp') {
-    require('./mcp-server.cjs');
+    require('./mcp-server.cjs').startServer();
     return;
   }
 
@@ -73,7 +78,7 @@ function main() {
       console.log(
         `Secrets: ${
           result.secretFindings.length
-            ? result.secretFindings.map((f) => `${f.file} (${f.rule})`).join(', ')
+            ? result.secretFindings.map(formatFinding).join(', ')
             : 'none'
         }`
       );
@@ -108,6 +113,9 @@ function main() {
     } else {
       console.log(`Tag: ${result.tag || tag} | OK: ${result.ok ? 'YES' : 'NO'}`);
       if (result.error) console.log(`Error: ${result.error}`);
+      if (result.tagAlreadyExists) console.log('Reason: Tag already exists in git repository');
+      if (result.versionMatches === false) console.log(`Reason: Version mismatch (manifest=${result.packageVersion})`);
+      if (result.cleanWorkingTree === false) console.log(`Reason: Working tree has ${result.dirtyCount} uncommitted change(s)`);
       if (result.gitError) console.log(`Git error: ${result.gitError}`);
     }
     if (!result.ok) process.exitCode = 1;
