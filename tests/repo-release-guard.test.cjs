@@ -357,7 +357,7 @@ test('build output, binary-looking files and folders merely named venv are still
 });
 
 test('manifest parsing handles BOM, TOML comments and multiline values, and rejects broken files', () => {
-  withRepo({ 'package.json': '﻿' + MANIFEST }, (dir) => {
+  withRepo({ 'package.json': '\uFEFF' + MANIFEST }, (dir) => {
     assert.equal(auditRepoHygiene(dir).ready, true);
     assert.equal(planReleaseTag(dir, 'v9.9.9').versionMatches, false);
   });
@@ -365,7 +365,7 @@ test('manifest parsing handles BOM, TOML comments and multiline values, and reje
   withRepo({ 'package.json': '{"private":true,"workspaces":["a"]}' }, (dir) => assert.equal(auditRepoHygiene(dir).checks.manifest, true));
   const good = [
     '[project] # meta\nname = "a"\nversion = "1.2.3"\n',
-    '﻿[ project ]\r\nname = "a"\r\nversion = "1.2.3" # [ not a bracket\r\n',
+    '\uFEFF[ project ]\r\nname = "a"\r\nversion = "1.2.3" # [ not a bracket\r\n',
     'project.name = "a"\nproject.version = "1.2.3"\n',
     '[project]\nname = "a"\ndescription = """\n[tool.poetry]\nversion = "0.0.0"\n"""\nkeywords = [\n  "x", # ]\n  "y",\n]\nversion = "1.2.3"\n[[tool.x]]\nversion = "7.7.7"\n'
   ];
@@ -388,6 +388,58 @@ test('manifest parsing handles BOM, TOML comments and multiline values, and reje
       const plan = planReleaseTag(dir, 'v1.0.0');
       assert.equal(plan.ok, false);
       assert.match(plan.error, /malformed/);
+    });
+  }
+});
+
+test('triple-quoted pyproject versions are compared against the tag', () => {
+  const cases = ['"""1.2.3"""', "'''1.2.3'''", '"""\n1.2.3"""', "'1.2.3'"];
+  for (const value of cases) {
+    withRepo({ 'pyproject.toml': '[project]\nname = "a"\nversion = ' + value + '\n' }, (dir) => {
+      assert.equal(auditRepoHygiene(dir).packageMeta.version, '1.2.3', value);
+      assert.equal(planReleaseTag(dir, 'v9.9.9').versionMatches, false, value);
+      assert.equal(planReleaseTag(dir, 'v1.2.3').versionMatches, true, value);
+    });
+  }
+});
+
+test('a declared but unreadable manifest version blocks the audit and the tag plan', () => {
+  const pyproject = [
+    '[project]\nname = "a"\nversion = 1.2.3\n',
+    '[project]\nname = "a"\nversion = ""\n',
+    '[project]\nname = "a"\nversion = ["1.2.3"]\n',
+    '[project]\nname = "a"\nversion = "1.2.3" "x"\n',
+    '[project]\nname = 5\nversion = "1.2.3"\n',
+    'project = { name = "a", version = "1.2.3" }\n',
+    '[tool]\npoetry = { name = "a", version = "1.2.3" }\n',
+    '[[project]]\nname = "a"\nversion = "1.2.3"\n'
+  ];
+  const fixtures = pyproject.map((body) => ({ 'pyproject.toml': body }));
+  for (const version of ['123', '""', 'null', '["1.0.0"]']) {
+    fixtures.push({ 'package.json': '{"name":"a","version":' + version + '}' });
+  }
+  for (const files of fixtures) {
+    withRepo(files, (dir) => {
+      const label = Object.values(files)[0];
+      assert.equal(auditRepoHygiene(dir).checks.manifest, false, label);
+      const plan = planReleaseTag(dir, 'v9.9.9');
+      assert.equal(plan.ok, false, label);
+      assert.match(plan.error, /Manifest/, label);
+    });
+  }
+});
+
+test('mariadb URLs and comma-separated Authorization headers are detected', () => {
+  const marker = 'ZZSECRET';
+  const lines = [
+    ['database-url-credentials', 'mariadb' + '://u:' + marker + '@db/app'],
+    ['bearer-token', 'headers.set("Authorization", "' + 'Bearer ' + marker + 'abcdefghijklmnopqrstuvwxyz")']
+  ];
+  for (const [rule, line] of lines) {
+    withRepo({ 'package.json': MANIFEST, 'conf.txt': line }, (dir) => {
+      const res = auditRepoHygiene(dir);
+      assert.deepEqual(res.secretFindings.map((f) => f.rule), [rule], line);
+      assert.equal(JSON.stringify(res).includes(marker), false);
     });
   }
 });
