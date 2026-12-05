@@ -10,7 +10,7 @@ Portable AI Skill (`SKILL.md`), CLI, and zero-dependency `stdio` **Model Context
 
 ## Tools & Capabilities
 
-- `audit_repo_hygiene`: Verifies `README.md`, `LICENSE`, `.gitignore`, `.github/workflows/*.yml`, and manifest validity (`package.json` or `pyproject.toml`), skips `.git`, `node_modules`, `dist`, `build`, `coverage`, `.next` and real virtualenvs (`.venv`/`venv` containing `pyvenv.cfg`), scans files up to 512 KB, flags committed `.env` files (excluding `.env.example`/`.sample`/`.template`/`.dist`), and scans for accidental credential patterns (Private Keys, GitHub, OpenAI, Anthropic, OpenRouter, Groq, xAI, Stripe, AWS, Google/Gemini, Hugging Face, npm, Slack, Discord webhooks, Bearer headers, and DB URL credentials) with line numbers and redacted previews (database URLs show only the scheme). The `pyproject.toml` check is structural (strings, brackets, statements), not a full TOML validator. A declared `name` or `version` that is not a non-empty string (or a `project` / `tool.poetry` inline table) fails the check.
+- `audit_repo_hygiene`: Verifies `README.md`, `LICENSE`, `.gitignore`, `.github/workflows/*.yml`, and manifest validity (`package.json` or `pyproject.toml`), skips `.git`, `node_modules`, `dist`, `build`, `coverage`, `.next` and real virtualenvs (`.venv`/`venv` containing `pyvenv.cfg`), scans files up to 512 KB, flags committed `.env` files (excluding `.env.example`/`.sample`/`.template`/`.dist`), and scans for accidental credential patterns (Private Keys, GitHub, OpenAI, Anthropic, OpenRouter, Groq, xAI, Stripe, AWS, Google/Gemini, Hugging Face, npm, Slack, Discord webhooks, Bearer headers, and DB URL credentials) with line numbers and redacted previews (database URLs show only the scheme). `pyproject.toml` is read with a bundled TOML parser. The check fails when the file does not parse (including duplicate keys), when `project`, `tool` or `tool.poetry` is not a table, when a declared `name` or `version` is not a non-empty string, or when `[project]` and `[tool.poetry]` declare different versions.
 - `list_worktrees`: Parses `git worktree list --porcelain` into structured JSON for multi-agent isolation.
 - `plan_release_tag`: Confirms SemVer tag alignment with `package.json` or `pyproject.toml`, verifies the tag does not already exist in Git, and checks working-tree cleanliness before tagging.
 
@@ -21,7 +21,7 @@ Portable AI Skill (`SKILL.md`), CLI, and zero-dependency `stdio` **Model Context
 ```bash
 node bin/repo-release-guard.cjs audit . --json
 node bin/repo-release-guard.cjs worktrees . --json
-node bin/repo-release-guard.cjs plan-tag . v1.2.1 --json
+node bin/repo-release-guard.cjs plan-tag . v1.2.2 --json
 ```
 
 ### MCP Server (`stdio`)
@@ -35,3 +35,5 @@ Or install via [`mcp-client-installer`](https://github.com/deusbr/mcp-client-ins
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
+
+Bundles [smol-toml](https://github.com/squirrelchat/smol-toml) (BSD-3-Clause) under [`lib/vendor/`](lib/vendor/README.md); there is nothing to install.

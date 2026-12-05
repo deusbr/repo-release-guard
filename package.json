@@ -1,6 +1,6 @@
 {
   "name": "repo-release-guard",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Portable AI Skill, CLI, and zero-dependency stdio MCP server for git worktree inspection, pre-release repository hygiene audits, and SemVer readiness checks.",
   "main": "index.cjs",
   "bin": {
@@ -8,7 +8,7 @@
     "repo-release-guard-mcp": "./bin/mcp-server.cjs"
   },
   "scripts": {
-    "check": "node --check index.cjs && node --check bin/repo-release-guard.cjs && node --check bin/mcp-server.cjs && node --check lib/audit.cjs && node --check tests/repo-release-guard.test.cjs",
+    "check": "node --check index.cjs && node --check bin/repo-release-guard.cjs && node --check bin/mcp-server.cjs && node --check lib/audit.cjs && node --check lib/vendor/smol-toml.cjs && node --check tests/repo-release-guard.test.cjs",
     "test": "node --test tests/repo-release-guard.test.cjs"
   },
   "keywords": [

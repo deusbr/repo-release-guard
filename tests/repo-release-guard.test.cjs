@@ -367,6 +367,8 @@ test('manifest parsing handles BOM, TOML comments and multiline values, and reje
     '[project] # meta\nname = "a"\nversion = "1.2.3"\n',
     '\uFEFF[ project ]\r\nname = "a"\r\nversion = "1.2.3" # [ not a bracket\r\n',
     'project.name = "a"\nproject.version = "1.2.3"\n',
+    'project = { name = "a", version = "1.2.3" }\n',
+    '[tool]\npoetry = { name = "a", version = "1.2.3" }\n',
     '[project]\nname = "a"\ndescription = """\n[tool.poetry]\nversion = "0.0.0"\n"""\nkeywords = [\n  "x", # ]\n  "y",\n]\nversion = "1.2.3"\n[[tool.x]]\nversion = "7.7.7"\n'
   ];
   for (const toml of good) {
@@ -410,8 +412,6 @@ test('a declared but unreadable manifest version blocks the audit and the tag pl
     '[project]\nname = "a"\nversion = ["1.2.3"]\n',
     '[project]\nname = "a"\nversion = "1.2.3" "x"\n',
     '[project]\nname = 5\nversion = "1.2.3"\n',
-    'project = { name = "a", version = "1.2.3" }\n',
-    '[tool]\npoetry = { name = "a", version = "1.2.3" }\n',
     '[[project]]\nname = "a"\nversion = "1.2.3"\n'
   ];
   const fixtures = pyproject.map((body) => ({ 'pyproject.toml': body }));
@@ -515,4 +515,57 @@ test('oversized NDJSON lines are discarded whole and parse errors do not echo in
   assert.equal(out.includes('ZZSECRET'), false);
   assert.match(out, /"id":7,"result":\{\}/);
   assert.equal(code, 0);
+});
+
+test('pyproject sections that declare different versions block the audit and the tag plan', () => {
+  const body = (first, second) => `[${first}]\nname = "a"\nversion = "9.9.9"\n[${second}]\nname = "a"\nversion = "1.2.3"\n`;
+  for (const toml of [body('tool.poetry', 'project'), body('project', 'tool.poetry')]) {
+    withRepo({ 'pyproject.toml': toml }, (dir) => {
+      const res = auditRepoHygiene(dir);
+      assert.equal(res.checks.manifest, false, toml);
+      assert.equal(res.packageMeta.versionConflict, true, toml);
+      const plan = planReleaseTag(dir, 'v9.9.9');
+      assert.equal(plan.ok, false, toml);
+      assert.match(plan.error, /different versions/, toml);
+    });
+  }
+  const same = '[project]\nname = "a"\nversion = "1.2.3"\n[tool.poetry]\nversion = "1.2.3"\n';
+  withRepo({ 'pyproject.toml': same }, (dir) => {
+    assert.equal(auditRepoHygiene(dir).checks.manifest, true);
+    assert.equal(planReleaseTag(dir, 'v9.9.9').versionMatches, false);
+  });
+});
+
+test('duplicate keys and version subtables in pyproject.toml block the tag plan', () => {
+  const cases = [
+    '[project]\nname = "a"\nversion = "9.9.9"\nversion = "1.2.3"\n',
+    '[project]\nname = "a"\nversion = "1.2.3"\n[project]\nversion = "9.9.9"\n',
+    '[project]\nname = "a"\n[project.version]\nvalue = "9.9.9"\n',
+    '[project]\nname = "a"\nversion.value = "9.9.9"\n',
+    '[project]\nname = "a"\nversion = 1979-05-27\n',
+    'tool = "poetry"\n[project]\nname = "a"\nversion = "1.2.3"\n'
+  ];
+  for (const toml of cases) {
+    withRepo({ 'pyproject.toml': toml }, (dir) => {
+      assert.equal(auditRepoHygiene(dir).checks.manifest, false, toml);
+      assert.equal(planReleaseTag(dir, 'v9.9.9').ok, false, toml);
+    });
+  }
+});
+
+test('quoted dotted keys and large integers do not change the declared version', () => {
+  const toml = '"project.version" = "9.9.9"\nbig = 9223372036854775807\n[project]\nname = "a"\nversion = "1.2.3"\n';
+  withRepo({ 'pyproject.toml': toml }, (dir) => {
+    const res = auditRepoHygiene(dir);
+    assert.equal(res.checks.manifest, true);
+    assert.equal(res.packageMeta.version, '1.2.3');
+    assert.equal(planReleaseTag(dir, 'v9.9.9').versionMatches, false);
+  });
+});
+
+test('vendored TOML parser matches the recorded upstream file', () => {
+  const file = path.resolve(__dirname, '../lib/vendor/smol-toml.cjs');
+  const text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  const hash = require('node:crypto').createHash('sha256').update(text).digest('hex');
+  assert.equal(hash, 'f9029370259e9a43a2f3e64fa1d39e72f3598188380ace83a0abb8261fa33555');
 });
