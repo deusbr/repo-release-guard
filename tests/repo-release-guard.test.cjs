@@ -569,3 +569,43 @@ test('vendored TOML parser matches the recorded upstream file', () => {
   const hash = require('node:crypto').createHash('sha256').update(text).digest('hex');
   assert.equal(hash, 'f9029370259e9a43a2f3e64fa1d39e72f3598188380ace83a0abb8261fa33555');
 });
+
+test('database URL credential scanner detects quotes, backticks, and >512 char passwords while ignoring query/fragment @ and placeholders', () => {
+  const marker = 'ZZSECRET';
+  const at = '@';
+  const bt = String.fromCharCode(96);
+  const realLeaks = [
+    'DB_URL=postgres://user:pa' + "'" + marker + at + 'db.example.com:5432/app',
+    'DB_URL=postgres://user:pa' + bt + marker + at + 'db.example.com:5432/app',
+    '"postgres://user:pa' + "'" + marker + at + 'db.example.com/app"',
+    'postgres://user:' + 'a'.repeat(600) + marker + at + 'db.example.com/app',
+    'postgres://prod_svc:password' + at + 'prod-rds.internal:5432/billing'
+  ];
+  for (const line of realLeaks) {
+    withRepo({ 'package.json': MANIFEST, 'conf.txt': line + '\n' }, (dir) => {
+      const res = auditRepoHygiene(dir);
+      assert.deepEqual(res.secretFindings.map((f) => f.rule), ['database-url-credentials'], line);
+      assert.equal(JSON.stringify(res).includes(marker), false);
+    });
+  }
+
+  const safeLines = [
+    'postgres://db.example.com:5432?x=a' + at + 'b',
+    'postgres://db.example.com:5432/app?email=alice' + at + 'example.com',
+    'redis://[::1]:6379/0#ops' + at + 'team',
+    'const u = ' + "'postgres://localhost:5432'" + ', email = ' + "'a" + at + "b'",
+    'postgres://user:${PLACEHOLDER}' + at + 'db.example.com:5432/app',
+    'postgres://user:${DB_PASSWORD}' + at + 'localhost:5432/app',
+    'mysql://user:<password>' + at + 'db.example.com/app',
+    'mongodb://user:{{DB_PASS}}' + at + 'db.example.com/app',
+    'postgres://user:YOUR_PASSWORD' + at + 'db.example.com/app',
+    'postgres://user:password' + at + 'localhost:5432/app',
+    'postgres://alice' + at + 'db.example.com:5432/app'
+  ];
+  for (const line of safeLines) {
+    withRepo({ 'package.json': MANIFEST, 'docs.txt': line + '\n' }, (dir) => {
+      const res = auditRepoHygiene(dir);
+      assert.deepEqual(res.secretFindings, [], line);
+    });
+  }
+});
