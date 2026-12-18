@@ -600,7 +600,14 @@ test('database URL credential scanner detects quotes, backticks, and >512 char p
     'mongodb://user:{{DB_PASS}}' + at + 'db.example.com/app',
     'postgres://user:YOUR_PASSWORD' + at + 'db.example.com/app',
     'postgres://user:password' + at + 'localhost:5432/app',
-    'postgres://alice' + at + 'db.example.com:5432/app'
+    'postgres://alice' + at + 'db.example.com:5432/app',
+    'postgres://${env:PGUSER}' + at + 'db.example.com:5432/app',
+    'postgres://${env:DB_USER}:${env:DB_PASS}' + at + 'db.example.com:5432/app',
+    'postgres://${env:DB_HOST}:5432/users/' + at + 'me',
+    'postgres://${env:DB_HOST}:${env:DB_PORT}/app?email=alice' + at + 'example.com',
+    'postgres://${env:DB_HOST}/users/' + at + 'me',
+    'mongodb://{{vault:DB_USER}}:{{vault:DB_PASS}}' + at + 'cluster.internal/app',
+    'postgres://user:${env:DB_PASS:fallback}' + at + 'localhost:5432/app'
   ];
   for (const line of safeLines) {
     withRepo({ 'package.json': MANIFEST, 'docs.txt': line + '\n' }, (dir) => {
@@ -608,4 +615,57 @@ test('database URL credential scanner detects quotes, backticks, and >512 char p
       assert.deepEqual(res.secretFindings, [], line);
     });
   }
+});
+
+test('database URL scanner detects real passwords after templated usernames, driver schemes, and linear unclosed templates', () => {
+  const marker = 'ZZSECRET';
+  const at = '@';
+  const leaks = [
+    ['postgres://', 'postgres://${env:DB_USER}:' + marker + 'Pass' + at + 'db.example.com:5432/app'],
+    ['postgresql+psycopg2://', 'postgresql+psycopg2://svc:' + marker + 'Pass' + at + 'db.example.com:5432/app'],
+    ['mysql+pymysql://', 'mysql+pymysql://${env:DB_USER}:' + marker + 'Pass' + at + '${env:DB_HOST}:3306/app'],
+    ['postgres://', 'postgres://user<1:' + marker + '>Pass' + at + 'db.example.com/app'],
+    ['postgres://', 'postgres://${DB_AUTH:-app:' + marker + 'Pass}' + at + 'db.prod.internal:5432/app'],
+    ['postgres://', 'postgres://${A-app:' + marker + '}' + at + 'db.prod.internal:5432/app'],
+    ['postgres://', 'postgres://${env:A:-app:' + marker + '}' + at + 'db.prod.internal:5432/app'],
+    ['postgres://', 'postgres://{{app:' + marker + '}}' + at + 'db.prod.internal:5432/app'],
+    ['postgres://', 'postgres://$(app:' + marker + ')' + at + 'db.prod.internal:5432/app'],
+    ['postgres://', 'postgres://<app:' + marker + '>' + at + 'db.prod.internal:5432/app'],
+    ['postgres://', 'postgres://[app:' + marker + ']' + at + 'db.prod.internal:5432/app']
+  ];
+  for (const [scheme, line] of leaks) {
+    withRepo({ 'package.json': MANIFEST, 'conf.txt': line + '\n' }, (dir) => {
+      const res = auditRepoHygiene(dir);
+      assert.deepEqual(res.secretFindings.map((f) => f.rule), ['database-url-credentials'], line);
+      assert.equal(res.secretFindings[0].preview, scheme + '***');
+      assert.equal(JSON.stringify(res).includes(marker), false);
+    });
+  }
+
+  const unclosed = 'postgres://' + '${'.repeat(20000) + 'host:5432/app';
+  const dashedUnclosed = 'postgres://' + '${' + 'a-'.repeat(20000) + ':' + at + 'db.example.com/app';
+  withRepo({ 'package.json': MANIFEST, 'long.txt': unclosed + '\n' }, (dir) => {
+    const started = Date.now();
+    assert.deepEqual(auditRepoHygiene(dir).secretFindings, []);
+    assert.ok(Date.now() - started < 5000);
+  });
+  withRepo({ 'package.json': MANIFEST, 'dashed.txt': dashedUnclosed + '\n' }, (dir) => {
+    const started = Date.now();
+    assert.deepEqual(auditRepoHygiene(dir).secretFindings, []);
+    assert.ok(Date.now() - started < 5000);
+  });
+});
+
+test('CLI rejects missing --git value and unknown flags', () => {
+  const cli = path.resolve(__dirname, '../bin/repo-release-guard.cjs');
+  for (const args of [['worktrees', '.', '--git'], ['worktrees', '.', '--git='], ['audit', '.', '--unknown-flag']]) {
+    assert.throws(
+      () => execFileSync(process.execPath, [cli, ...args], { stdio: ['pipe', 'pipe', 'pipe'] }),
+      (err) => err.status === 1
+    );
+  }
+  assert.throws(
+    () => execFileSync(process.execPath, [cli, 'audit', '.', '--token=ZZSECRETVALUE'], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }),
+    (err) => err.status === 1 && String(err.stderr).includes('Unknown option: --token') && !String(err.stderr).includes('ZZSECRETVALUE')
+  );
 });

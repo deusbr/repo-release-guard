@@ -30,14 +30,30 @@ function parseArgs(argv) {
   let help = false;
   let version = false;
   let gitBin = process.env.GIT_BIN || 'git';
+  let endOfOptions = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--json') json = true;
+    if (endOfOptions) {
+      positionals.push(a);
+    } else if (a === '--') {
+      endOfOptions = true;
+    } else if (a === '--json') json = true;
     else if (a === '-h' || a === '--help') help = true;
     else if (a === '-v' || a === '--version') version = true;
-    else if (a === '--git' && argv[i + 1]) gitBin = argv[++i];
-    else positionals.push(a);
+    else if (a === '--git') {
+      if (i + 1 >= argv.length || !argv[i + 1]) {
+        throw new Error('Missing value for --git');
+      }
+      gitBin = argv[++i];
+    } else if (a.startsWith('--git=')) {
+      const value = a.slice(6);
+      if (!value) throw new Error('Missing value for --git');
+      gitBin = value;
+    } else if (a.startsWith('-') && a !== '-') {
+      const flagName = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+      throw new Error(`Unknown option: ${flagName}`);
+    } else positionals.push(a);
   }
 
   return { positionals, json, help, version, gitBin };
